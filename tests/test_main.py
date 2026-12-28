@@ -83,7 +83,7 @@ def test_search_and_groups():
     assert sorted(grouped) == sorted(main["TOOLS"])
     main["search"]("password")
     assert not main["el"]("card-unlock").hidden and main["el"]("card-merge").hidden
-    assert main["el"]("group-Edit").hidden and main["el"]("no-match").hidden
+    assert main["el"]("cat-All").checked and main["el"]("no-match").hidden
 
 
 def test_compare_takes_exactly_two():

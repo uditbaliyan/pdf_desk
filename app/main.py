@@ -284,9 +284,11 @@ async def copy():
 
 
 def on_click(event):
-    if event.target.id == "theme":
-        dark = document.documentElement.classList.toggle("dark")
-        window.localStorage.setItem("theme", "dark" if dark else "light")
+    if event.target.id == "theme":  # CSS has already switched; just remember it
+        return save_theme()
+    chosen = event.target.closest(".menu a")
+    if chosen:
+        chosen.closest(".menu").hidePopover()
         return
     global extracted
     tool = key()
@@ -338,15 +340,14 @@ def on_change(event):
 
 def search(text):
     words, found = text.lower().split(), 0
+    if words:  # search every category
+        el("cat-All").checked = True
     for group, keys in GROUPS.items():
-        shown = 0
         for k in keys:
             about = f"{group} {TOOLS[k][0]} {TOOLS[k][1]}".lower()
             hit = all(word in about for word in words)
             el(f"card-{k}").hidden = not hit
-            shown += hit
-        el(f"group-{group}").hidden = not shown
-        found += shown
+            found += hit
     el("no-match").hidden = bool(found)
 
 
@@ -367,7 +368,9 @@ async def boot():
         document.addEventListener("click", create_proxy(on_click))
         document.addEventListener("change", create_proxy(on_change))
         document.addEventListener("input", create_proxy(on_option))
-        el("engine").hidden = True
+        el("engine").className = "ready"
+        el("engine").title = "Ready"
+        el("engine").innerHTML = '<i></i><span class="sr">Ready</span>'
         el("search").disabled = False
         for tool in TOOLS:  # files chosen while loading
             picker = el(f"picker-{tool}")
@@ -381,6 +384,23 @@ async def boot():
             el("engine").innerHTML = '<p class="error">Oops, we couldn\'t start. Please reload the page.</p>'
 
 
-if window.localStorage.getItem("theme") == "dark":
-    document.documentElement.classList.add("dark")
+def system_dark():
+    return bool(window.matchMedia("(prefers-color-scheme: dark)").matches)
+
+
+def save_theme():
+    dark = bool(el("theme").checked) != system_dark()
+    window.localStorage.setItem("theme", "dark" if dark else "light")
+
+
+def restore_theme():
+    """The checkbox flips the system theme. A click made while loading wins."""
+    saved = window.localStorage.getItem("theme")
+    if getattr(el("theme"), "checked", False):
+        save_theme()
+    elif saved:
+        el("theme").checked = (saved == "dark") != system_dark()
+
+
+restore_theme()
 asyncio.ensure_future(boot())
