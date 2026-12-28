@@ -41,13 +41,29 @@ def page_count(data):
 
 
 def thumbnails(data, limit=60, width=140):
-    """PNG previews of the first `limit` pages (images work too)."""
-    import pymupdf
-    with pymupdf.open(stream=data) as doc:
+    """PNG previews of the first `limit` pages (JPG and PNG files work too)."""
+    def png(image):
+        out = io.BytesIO()
+        image.save(out, "PNG")
+        return out.getvalue()
+
+    if data.startswith((b"\x89PNG", b"\xff\xd8")):
+        from PIL import Image, ImageOps
+        try:
+            image = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+            image.thumbnail((width, width * 4))
+        except Exception as exc:
+            raise Problem("This isn't an image we can read.") from exc
+        yield png(image.convert("RGBA"))
+        return
+    import pypdfium2
+    doc = pypdfium2.PdfDocument(data)
+    try:
         for i in range(min(len(doc), limit)):
             page = doc[i]
-            zoom = width / max(page.rect.width, 1)
-            yield page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom)).tobytes("png")
+            yield png(page.render(scale=width / max(page.get_width(), 1)).to_pil())
+    finally:
+        doc.close()
 
 
 def merge(files):
@@ -61,7 +77,11 @@ def arrange(data, pages):
     """pages: [(index, clockwise_degrees), ...] in output order."""
     if not pages:
         raise Problem("Keep or select at least one page.")
-    reader, writer = _read(data), PdfWriter()
+    return _build(_read(data), pages)
+
+
+def _build(reader, pages):
+    writer = PdfWriter()
     for index, turn in pages:
         writer.add_page(reader.pages[index]).rotate(turn)
     return _save(writer)
@@ -71,10 +91,10 @@ def split(data, groups):
     """groups: lists of page indexes, one output file each. Returns a ZIP."""
     if not groups:
         raise Problem("Select at least one page.")
-    out = io.BytesIO()
+    reader, out = _read(data), io.BytesIO()
     with zipfile.ZipFile(out, "w") as archive:
         for n, group in enumerate(groups, 1):
-            archive.writestr(f"part-{n}.pdf", arrange(data, [(i, 0) for i in group]))
+            archive.writestr(f"part-{n}.pdf", _build(reader, [(i, 0) for i in group]))
     return out.getvalue()
 
 

@@ -12,14 +12,16 @@ from pyscript.ffi import create_proxy, to_js
 from registry import MANY, PAGED, TOOLS
 
 LIMIT = 50 * 1024 * 1024
-PINS = {"pypdf": "pypdf==6.1.0", "reportlab": "reportlab==4.4.3"}  # tested versions
+PINS = {"pypdf": "pypdf==7.4.2", "reportlab": "reportlab==4.4.3",
+        "pypdfium2": "pypdfium2==5.16.1"}  # tested versions
 NEEDS = {"stamp": ["reportlab"], "compress": ["pymupdf"]}
 items = {k: [] for k in TOOLS}  # cards on screen
 source = {}  # the single open file for each non-merge tool
 installed = set()
 lock = asyncio.Lock()
+install_lock = asyncio.Lock()  # warm-up and jobs must not install at once
 micropip = tools = None
-last_url = None
+urls = {}  # one download link per tool
 extracted = ""
 
 
@@ -38,14 +40,26 @@ def say(tool, html):
 async def need(*packages):
     """Install each package once; later calls return immediately."""
     global micropip
-    missing = [p for p in packages if p not in installed]
-    if missing:
+    async with install_lock:
+        missing = [p for p in packages if p not in installed]
+        if not missing:
+            return
         if micropip is None:
             await pyodide_js.loadPackage("micropip")
             import micropip as module
             micropip = module
         await micropip.install([PINS.get(p, p) for p in missing])
         installed.update(missing)
+
+
+async def warm(*_):
+    """Fetch only what the open tool will need."""
+    tool = key()
+    wanted = NEEDS.get(tool, []) + (["pypdfium2"] if tool in ("images", "merge", *PAGED) else [])
+    try:
+        await need(*wanted)
+    except Exception:
+        traceback.print_exc()  # the job itself will retry and report
 
 
 async def guard(tool, job):
@@ -73,6 +87,13 @@ def button(act, i, label, name):
     return f'<button data-act="{act}" data-i="{i}" aria-label="{name}">{label}</button>'
 
 
+def invalidate(tool):
+    """Remove a result that no longer matches the files or options."""
+    if tool in urls:
+        URL.revokeObjectURL(urls.pop(tool))
+    say(tool, "")
+
+
 def draw(tool):
     html = ""
     for i, item in enumerate(items[tool]):
@@ -87,7 +108,7 @@ def draw(tool):
         chosen = ' class="on"' if item.get("on") else ""
         html += f"<li{chosen}{pick}>{image}<span>{escape(item['label'])}</span><div>{controls}</div></li>"
     el(f"list-{tool}").innerHTML = html
-    say(tool, "")
+    invalidate(tool)
     refresh(tool)
 
 
@@ -96,54 +117,54 @@ def data_url(png):
 
 
 async def preview(data):
-    await need("pymupdf")
+    await need("pypdfium2", "pillow")
     return [data_url(png) for png in tools.thumbnails(data)]
 
 
 async def add(tool, chosen):
+    """Read every file first; change the screen's state only if all succeed."""
     picked = [chosen.item(i) for i in range(chosen.length)]
+    el(f"picker-{tool}").value = ""  # so the same file can be chosen again
     if not picked:
         return
-    used = sum(len(i["data"]) for i in items[tool] if tool in MANY)
-    if used + sum(f.size for f in picked) > LIMIT:
-        raise tools.Problem("These files are over the 50 MB limit.")
-    say(tool, "<p>Reading your files…</p><progress></progress>")
     if tool not in MANY:
         picked = picked[:1]
-        items[tool].clear()
-        source.pop(tool, None)
+    used = sum(len(i["data"]) for i in items[tool]) if tool in MANY else 0
+    if used + sum(f.size for f in picked) > LIMIT:
+        raise tools.Problem("These files are over the 50 MB limit.")
+    invalidate(tool)
+    say(tool, "<p>Reading your files…</p><progress></progress>")
+    cards, opened = [], None
     for f in picked:
         data = (await f.arrayBuffer()).to_bytes()
         name = str(f.name)
-        if tool == "images":
-            thumbs = await preview(data)
-            items[tool].append(dict(label=name, data=data, thumb=thumbs[0], turn=0))
-            continue
-        total = tools.page_count(data) if tool != "protect" else 0
-        if tool == "merge":
-            thumbs = await preview(data)
-            items[tool].append(dict(label=f"{name} ({total} pages)", data=data, thumb=thumbs[0], turn=0))
-            continue
-        source[tool] = (name, data)
+        try:
+            total = tools.page_count(data) if tool not in ("images", "protect") else 0
+            thumbs = await preview(data) if tool in ("images", "merge", *PAGED) else []
+        except tools.Problem as exc:
+            raise tools.Problem(f"{name}: {exc}") from exc
+        opened = (name, data)
         if tool in PAGED:
-            thumbs = await preview(data)
-            for n in range(total):
-                items[tool].append(dict(label=f"Page {n + 1}", page=n, data=b"", turn=0,
-                                        thumb=thumbs[n] if n < len(thumbs) else ""))
+            cards += [dict(label=f"Page {n + 1}", page=n, data=b"", turn=0,
+                           thumb=thumbs[n] if n < len(thumbs) else "") for n in range(total)]
         else:
-            items[tool].append(dict(label=name, data=data, thumb="", turn=0))
+            label = f"{name} ({total} pages)" if tool == "merge" else name
+            cards.append(dict(label=label, data=data, turn=0, thumb=thumbs[0] if thumbs else ""))
+    if tool in MANY:
+        items[tool].extend(cards)
+    else:
+        items[tool][:] = cards
+        source[tool] = opened
     draw(tool)
 
 
 def publish(tool, result, filename, note=""):
-    global last_url
-    if last_url:
-        URL.revokeObjectURL(last_url)
+    invalidate(tool)
     array = Uint8Array.new(len(result))
     array.assign(result)
-    last_url = URL.createObjectURL(Blob.new(to_js([array])))
+    urls[tool] = URL.createObjectURL(Blob.new(to_js([array])))
     say(tool, f'<p>Your file is ready ({len(result) / 1048576:.2f} MB). {note}</p>'
-              f'<a class="btn primary" href="{last_url}" download="{filename}">Download</a> '
+              f'<a class="btn primary" href="{urls[tool]}" download="{filename}">Download</a> '
               '<button data-act="reset">Start over</button>')
 
 
@@ -201,6 +222,7 @@ def on_click(event):
         dark = document.documentElement.classList.toggle("dark")
         window.localStorage.setItem("theme", "dark" if dark else "light")
         return
+    global extracted
     tool = key()
     node = event.target.closest("[data-act], .run")
     if not node or tool not in TOOLS or lock.locked():
@@ -214,7 +236,11 @@ def on_click(event):
     if act == "reset":
         cards.clear()
         source.pop(tool, None)
-        el(f"picker-{tool}").value = ""
+        for name, _, kind, default in TOOLS[tool][3]:
+            if not isinstance(kind, list):
+                el(f"{tool}-{name}").value = default  # also forgets passwords
+        if tool == "text":
+            extracted = ""
     else:
         i = int(node.getAttribute("data-i"))
         if act == "pick":
@@ -235,6 +261,14 @@ def on_change(event):
     if str(target.id).startswith("picker-") and target.files.length:
         tool = str(target.id)[7:]
         start(tool, add(tool, target.files))
+    else:
+        on_option(event)
+
+
+def on_option(event):
+    tool = str(event.target.id).split("-")[0]
+    if tool in urls and not lock.locked():
+        invalidate(tool)
 
 
 async def boot():
@@ -245,12 +279,14 @@ async def boot():
         tools = module
         document.addEventListener("click", create_proxy(on_click))
         document.addEventListener("change", create_proxy(on_change))
+        document.addEventListener("input", create_proxy(on_option))
         el("engine").hidden = True
         for tool in TOOLS:  # files chosen while loading
             picker = el(f"picker-{tool}")
             if picker.files.length:
                 start(tool, add(tool, picker.files))
-        await need("pymupdf", "reportlab")  # warm up in the background
+        window.addEventListener("hashchange", create_proxy(lambda e: asyncio.ensure_future(warm())))
+        await warm()
     except Exception:
         traceback.print_exc()
         if tools is None:
