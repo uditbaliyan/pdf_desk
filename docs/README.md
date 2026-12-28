@@ -26,7 +26,7 @@ Open http://localhost:8000. Do not open `index.html` by double-clicking it: the 
 
 ## Read next
 - [Architecture and request flow](architecture.md)
-- Tools: [Merge](tools/merge.md), [Split](tools/split.md), [Organize](tools/organize.md), [Images to PDF](tools/images.md), [Watermark and numbers](tools/stamp.md), [Protect or unlock](tools/protect.md), [Extract text](tools/text.md), [Compress](tools/compress.md)
+- Tools: [Merge](tools/merge.md), [Split](tools/split.md), [Organize](tools/organize.md), [Images to PDF](tools/images.md), [Add watermark](tools/watermark.md), [Add page numbers](tools/numbers.md), [Protect](tools/protect.md), [Unlock](tools/unlock.md), [Rotate pages](tools/rotate.md), [Delete pages](tools/delete.md), [Extract pages](tools/extract.md), [Reverse pages](tools/reverse.md), [Crop pages](tools/crop.md), [Edit metadata](tools/metadata.md), [PDF to images](tools/tojpg.md), [Extract images](tools/extractimages.md), [Header and footer](tools/headerfooter.md), [Bates numbering](tools/bates.md), [Compare text](tools/compare.md), [Fill in a form](tools/fillform.md), [Flatten PDF](tools/flatten.md), [Add a signature](tools/sign.md), [Grayscale PDF](tools/grayscale.md), [Extract text](tools/text.md), [Compress](tools/compress.md)
 - [Add a tool](add-a-tool.md)
 - [Testing](testing.md), [Deployment](deployment.md), [Troubleshooting](troubleshooting.md)
 - [Licenses and privacy](licenses-and-privacy.md)

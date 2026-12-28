@@ -14,7 +14,7 @@
 | mini-coi.js | MIT |
 | Lato, Red Hat Text fonts | SIL Open Font License |
 
-**Open issue:** the project has no LICENSE file. Because Compress uses PyMuPDF, choose an AGPL-compatible license and link to the source from the site, buy a commercial license, or replace PyMuPDF. This is not legal advice.
+PDF Desk is licensed under AGPL-3.0 ([LICENSE](../LICENSE)), which suits its use of PyMuPDF. The site footer links to the source. If you host a changed copy, point that link at your own source. This is not legal advice.
 
 ## Privacy
 - The code has no upload step. Files are read into browser memory and processed there.

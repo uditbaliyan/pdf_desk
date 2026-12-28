@@ -1,6 +1,6 @@
 # Add a tool
 
-Example: rotate every page.
+Example (simplified): a tool that rotates every page.
 
 1. `app/tools.py`: write the operation. Take bytes, return bytes, raise `Problem` for messages the user should see.
 ```python
@@ -12,7 +12,7 @@ def rotate_all(data, turn="90"):
     "rotate": ("Rotate PDF", "Turn every page.", "Rotate PDF", [
         ("turn", "Degrees clockwise", ["90", "180", "270"], None)]),
 ```
-3. `app/main.py`: in `run()`, add this before the final `else`.
+3. `app/main.py`: in `run()`, add this before the final `else`. A tool whose function has the same name as its key only needs an `OUTPUT` entry. Also add the key to `GROUPS` in `registry.py`.
 ```python
     elif tool == "rotate":
         publish(tool, tools.rotate_all(data, **options), "rotated.pdf")

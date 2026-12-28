@@ -28,8 +28,9 @@ flowchart LR
 |---|---|
 | start-up | pypdf, Pillow, cryptography |
 | opening Merge, Split, Organize, Images | pypdfium2 |
-| opening Watermark | ReportLab |
-| opening Compress | PyMuPDF |
+| opening Watermark, Page numbers, Header and footer, Bates, or Signature | ReportLab |
+| opening PDF to images | pypdfium2 |
+| opening Compress, Flatten, Grayscale | PyMuPDF |
 
 `need()` installs each package once. Versions of pypdf, ReportLab and pypdfium2 are pinned in `PINS` in `main.py`. The others come with the Pyodide release that PyScript uses. cryptography is installed before pypdf is imported, so that AES files work.
 

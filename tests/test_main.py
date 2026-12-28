@@ -63,3 +63,40 @@ def test_each_tool_keeps_its_own_link():
     assert set(main["urls"]) == {"merge", "text"}
     main["on_option"](NS(target=NS(id="text-x")))
     assert set(main["urls"]) == {"merge"}
+
+
+def test_unlock_accepts_a_locked_file():
+    main = load()
+    add(main, "unlock", tools.protect(PDF, "pw", confirm="pw"))
+    assert main["source"]["unlock"]
+
+
+def test_cards_are_toggle_buttons():
+    main = load()
+    add(main, "split", PDF)
+    assert main["el"]("list-split").innerHTML.count('aria-pressed="false"') == 3
+
+
+def test_search_and_groups():
+    main = load()
+    grouped = [k for keys in main["GROUPS"].values() for k in keys]
+    assert sorted(grouped) == sorted(main["TOOLS"])
+    main["search"]("password")
+    assert not main["el"]("card-unlock").hidden and main["el"]("card-merge").hidden
+    assert main["el"]("group-Edit").hidden and main["el"]("no-match").hidden
+
+
+def test_compare_takes_exactly_two():
+    main = load()
+    add(main, "compare", PDF)
+    assert main["el"]("run-compare").disabled
+    add(main, "compare", PDF)
+    add(main, "compare", PDF)
+    assert len(main["items"]["compare"]) == 2 and "exactly two" in main["el"]("status-compare").innerHTML
+
+
+def test_form_fields_are_listed_and_escaped():
+    main = load()
+    main["show_fields"]([dict(name="<b>", kind="/Tx", value='"x', options=[], multiline=False)])
+    html = main["el"]("fields-fillform").innerHTML
+    assert "&lt;b&gt;" in html and "&quot;x" in html
