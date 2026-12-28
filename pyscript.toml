@@ -1,0 +1,5 @@
+packages = ["pypdf", "pillow", "cryptography"]
+
+[files]
+"./app/tools.py" = "tools.py"
+"./app/registry.py" = "registry.py"

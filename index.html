@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF Desk</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700&family=Red+Hat+Text:wght@500;600&display=swap">
+<link rel="stylesheet" href="https://pyscript.net/releases/2025.8.1/core.css">
+<link rel="stylesheet" href="assets/style.css">
+<script type="module" src="https://pyscript.net/releases/2025.8.1/core.js"></script>
+</head>
+<body>
+<header><a href="#" class="brand">PDF Desk</a><button id="theme" type="button">Light / dark</button></header>
+<main>
+<!--views-->
+<p id="engine" role="status">Getting the PDF engine ready. You can pick a tool and files now.</p>
+<div id="home"><h1>PDF tools that stay on your device</h1><p>Your files are processed in this browser and are never uploaded.</p><div class="grid"><a class="card" href="#merge"><h2>Merge PDFs</h2>Join several files into one.</a><a class="card" href="#split"><h2>Split PDF</h2>Save page ranges as separate files.</a><a class="card" href="#organize"><h2>Organize pages</h2>Rotate, delete and reorder.</a><a class="card" href="#images"><h2>Images to PDF</h2>Turn JPG and PNG files into a PDF.</a><a class="card" href="#stamp"><h2>Watermark and numbers</h2>Add text or page numbers.</a><a class="card" href="#protect"><h2>Protect or unlock</h2>Add or remove a known password.</a><a class="card" href="#text"><h2>Extract text</h2>Save the text as a .txt file.</a><a class="card" href="#compress"><h2>Compress PDF</h2>Shrink the file where possible.</a></div></div>
+<section class="view" id="merge"><a href="#">All tools</a><h1>Merge PDFs</h1><p>Join several files into one.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-merge" type="file" accept=".pdf" multiple></label><ul id="list-merge"></ul><button class="primary" id="run-merge" disabled>Merge PDFs</button><div id="status-merge" role="status"></div></section>
+<section class="view" id="split"><a href="#">All tools</a><h1>Split PDF</h1><p>Save page ranges as separate files.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-split" type="file" accept=".pdf"></label><ul id="list-split"></ul><label class="field">Ranges, e.g. 1-3, 5 (blank: every page)<input id="split-ranges" type="text"></label><button class="primary" id="run-split" disabled>Split PDF</button><div id="status-split" role="status"></div></section>
+<section class="view" id="organize"><a href="#">All tools</a><h1>Organize pages</h1><p>Rotate, delete and reorder.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-organize" type="file" accept=".pdf"></label><ul id="list-organize"></ul><label class="field">Pages to keep, in order, e.g. 3, 1-2 (blank: all)<input id="organize-order" type="text"></label><label class="field">Rotate clockwise (degrees)<select id="organize-rotate"><option>0</option><option>90</option><option>180</option><option>270</option></select></label><button class="primary" id="run-organize" disabled>Organize pages</button><div id="status-organize" role="status"></div></section>
+<section class="view" id="images"><a href="#">All tools</a><h1>Images to PDF</h1><p>Turn JPG and PNG files into a PDF.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-images" type="file" accept=".jpg,.jpeg,.png" multiple></label><ul id="list-images"></ul><button class="primary" id="run-images" disabled>Images to PDF</button><div id="status-images" role="status"></div></section>
+<section class="view" id="stamp"><a href="#">All tools</a><h1>Watermark and numbers</h1><p>Add text or page numbers.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-stamp" type="file" accept=".pdf"></label><ul id="list-stamp"></ul><label class="field">Watermark text<input id="stamp-text" type="text"></label><label class="field">Page numbers<select id="stamp-numbers"><option>no</option><option>yes</option></select></label><button class="primary" id="run-stamp" disabled>Watermark and numbers</button><div id="status-stamp" role="status"></div></section>
+<section class="view" id="protect"><a href="#">All tools</a><h1>Protect or unlock</h1><p>Add or remove a known password.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-protect" type="file" accept=".pdf"></label><ul id="list-protect"></ul><label class="field">Action<select id="protect-action"><option>protect</option><option>unlock</option></select></label><label class="field">Password<input id="protect-password" type="password"></label><button class="primary" id="run-protect" disabled>Protect or unlock</button><div id="status-protect" role="status"></div></section>
+<section class="view" id="text"><a href="#">All tools</a><h1>Extract text</h1><p>Save the text as a .txt file.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-text" type="file" accept=".pdf"></label><ul id="list-text"></ul><button class="primary" id="run-text" disabled>Extract text</button><div id="status-text" role="status"></div></section>
+<section class="view" id="compress"><a href="#">All tools</a><h1>Compress PDF</h1><p>Shrink the file where possible.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-compress" type="file" accept=".pdf"></label><ul id="list-compress"></ul><button class="primary" id="run-compress" disabled>Compress PDF</button><div id="status-compress" role="status"></div></section>
+<!--/views-->
+</main>
+<script type="py" src="app/main.py" config="pyscript.toml"></script>
+</body>
+</html>
