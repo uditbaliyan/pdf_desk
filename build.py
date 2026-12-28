@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, "app")
-from registry import GROUPS, MANY, TOOLS
+from registry import GROUPS, MANY, SELECT, TOOLS
 
 
 def view(key, title, about, button, fields):
@@ -23,17 +23,30 @@ def view(key, title, about, button, fields):
         inputs += f'<label class="field">{label}{control}</label>'
     accept = ".jpg,.jpeg,.png" if key == "images" else ".pdf"
     many = " multiple" if key in MANY else ""
+    noun = "images" if key == "images" else "PDFs" if many else "PDF"
     if key == "fillform":
         inputs += '<div id="fields-fillform"></div>'
+    if key == "split":
+        modes = TOOLS[key][3][0][2]
+        radios = "".join(f'<label class="opt"><input type="radio" name="split-radio" id="split-mode{n}" value="{o}"{" checked" if n == 1 else ""}>{o}</label>'
+                         for n, o in enumerate(modes, 1))
+        inputs = inputs.replace('<label class="field">How to split', radios + '<label class="field" hidden>How to split')
+        inputs = inputs.replace('<label class="field">N (', '<label class="field f-size">N (')
+    bar = ""
+    if key in SELECT:
+        bar = ('<div class="bar">' + "".join(f'<button type="button" data-act="{a}">{t}</button>' for a, t in
+               (("all", "Select all"), ("none", "Clear"), ("odd", "Odd"), ("even", "Even")))
+               + f'<b id="count-{key}">0 selected</b><label>Size <input type="range" id="size-{key}" min="110" max="240" value="160"></label></div>')
     return (
-        f'<section class="view" id="{key}"><a href="#">All tools</a><h1>{title}</h1><p>{about}</p>'
-        f'<div class="drop">Drop files here or click to choose (50 MB max)'
-        f'<input id="picker-{key}" type="file" accept="{accept}"{many}></div>'
-        f'<ul class="cards" id="list-{key}"></ul>{inputs}'
-        f'<button class="primary run" id="run-{key}" disabled>{button}</button>'
+        f'<section class="view" id="{key}"><p class="crumbs"><a href="#">All tools</a> / {GROUP_OF[key]} / <b>{title}</b></p>'
+        f'<h1>{title}</h1><p>{about}</p><div class="work"><div class="stage"><div id="file-{key}"></div>'
+        f'<div class="drop"><span class="btn primary">Choose {noun}</span><span class="hint">or drop here</span>'
+        f'<small>Max 50 MB. Stays on your device.</small><span class="again">{"+ Add more files" if many else "Change file"}</span>'
+        f'<input id="picker-{key}" type="file" aria-label="Choose {noun}" accept="{accept}"{many}></div>'
+        f'{bar}<ul class="cards" id="list-{key}"></ul></div><div class="panel">{inputs}'
+        f'<button class="primary run" id="run-{key}" disabled>{button}</button></div></div>'
         f'<div id="status-{key}" role="status"></div></section>'
     )
-
 
 ICONS = {
     "merge": "M4 4l6 6M10 5v5H5M20 20l-6-6M14 19v-5h5", "split": "M10 10L4 4M4 9V4h5M14 14l6 6M20 15v5h-5",
@@ -53,23 +66,41 @@ ICONS = {
 GROUP_OF = {k: name for name, keys in GROUPS.items() for k in keys}
 
 
-def card(k):
-    return (f'<a class="card cat-{GROUP_OF[k]}" id="card-{k}" href="#{k}">'
+SHORT = dict(x.split(":") for x in (
+    "merge:Merge|Combine PDFs into one file;split:Split|Separate pages into files;organize:Organize pages|Reorder, rotate and delete;"
+    "rotate:Rotate|Turn pages 90 or 180 degrees;delete:Delete|Remove unwanted pages;extract:Extract pages|Save selected pages as PDF;"
+    "reverse:Reverse|Flip page order back to front;compare:Compare text|Spot text changes between PDFs;images:Images to PDF|Convert JPG and PNG to PDF;"
+    "tojpg:PDF to images|Export each page as PNG or JPG;extractimages:Extract images|Save embedded pictures;text:Extract text|Pull plain text from pages;"
+    "watermark:Watermark|Stamp text across pages;numbers:Page numbers|Add page numbering;headerfooter:Header and footer|Add top or bottom text;"
+    "bates:Bates numbering|Sequential legal numbering;crop:Crop|Trim page margins in mm;metadata:Metadata|Edit title, author and subject;"
+    "fillform:Fill form|Complete interactive fields;flatten:Flatten|Lock form fields into pages;protect:Protect|Encrypt PDF with a password;"
+    "unlock:Unlock|Remove password protection;sign:Add signature|Place a signature image;compress:Compress|Shrink file size;"
+    "grayscale:Grayscale|Convert pages to black and white").split(";"))
+
+
+def card(k, ident=True):
+    name, about = SHORT[k].split("|")
+    attr = f' id="card-{k}"' if ident else ""
+    return (f'<a class="card cat-{GROUP_OF[k]}"{attr} href="#{k}">'
             f'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="{ICONS[k]}"/></svg>'
-            f'<h2>{TOOLS[k][0]}</h2>{TOOLS[k][1]}</a>')
+            f'<span><h3>{name}</h3>{about}</span></a>')
 
 
 chips = "".join(
     f'<label><input type="radio" name="cat" id="cat-{c}"{" checked" if c == "All" else ""}>{c}</label>'
     for c in ("All", *GROUPS)
 )
-cards = "".join(card(k) for keys in GROUPS.values() for k in keys)
+quick = "".join(card(k, False) for k in ("merge", "split", "compress", "images"))
+groups = "".join(f'<section class="group cat-{g}"><h2>{g}</h2><div class="grid">{"".join(map(card, keys))}</div></section>'
+                 for g, keys in GROUPS.items())
 pages = [
-    '<div id="home"><h1>Every PDF tool, right on your device</h1>'
-    "<p>Free to use. Your files never leave this browser.</p>"
-    '<input id="search" type="search" aria-label="Search tools" placeholder="Search tools" disabled>'
-    f'<fieldset class="chips"><legend class="sr">Category</legend>{chips}</fieldset>'
-    f'<div class="grid">{cards}</div><p id="no-match" role="status" hidden>No tool matches.</p></div>',
+    '<div id="home"><div class="hero"><div><h1>Every PDF tool, right on your device</h1>'
+    "<p>Free to use. Your files never leave this browser.</p></div>"
+    '<input id="search" type="search" aria-label="Search tools" placeholder="Search 25 PDF tools...  ( / )" disabled></div>'
+    f'<div class="quick"><h2>Quick start</h2><div class="grid">{quick}</div></div>'
+    f'<fieldset class="chips"><legend class="sr">Category</legend>{chips}</fieldset>{groups}'
+    '<p id="no-match" role="status" hidden>No tool matches.</p>'
+    '<div class="steps"><ol><li>Choose file</li><li>Adjust</li><li>Download</li></ol><span>All processing happens locally in your browser.</span></div></div>',
 ]
 pages += [view(k, *t) for k, t in TOOLS.items()]
 pages.append(  # old links
@@ -94,10 +125,10 @@ header = (
     + link("merge", "Merge") + link("split", "Split") + link("compress", "Compress")
     + menu("convert", "Convert", "<div>" + "".join(map(link, GROUPS["Convert"])) + "</div>")
     + menu("all", "All tools", everything)
-    + '</nav><div id="engine" role="status" title="Getting ready"><i></i><span class="sr">Getting ready</span>'
+    + '</nav><div id="engine" role="status" title="Getting ready"><i></i><b>Starting engine</b>'
     '<span class="slow">Slow to load. Try reloading.</span></div>'
     '<label class="theme" title="Light or dark"><input type="checkbox" id="theme" aria-label="Switch light or dark">'
-    "<span aria-hidden=\"true\">◐</span></label></header>"
+    "<span aria-hidden=\"true\"></span></label></header>"
 )
 path = Path("index.html")
 block = "<!--views-->\n" + "\n".join(pages) + "\n<!--/views-->"

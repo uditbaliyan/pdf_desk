@@ -103,6 +103,21 @@ def invalidate(tool):
     say(tool, "")
 
 
+def count(tool):
+    if tool in SELECT:
+        el(f"count-{tool}").textContent = f"{sum(bool(c.get('on')) for c in items[tool])} selected"
+
+
+def file_bar(tool):
+    html = ""
+    if tool not in MANY and tool in source:
+        name, data = source[tool]
+        pages = f"{len(items[tool])} pages · " if tool in PAGED else ""
+        html = (f'<div class="filebar"><span><b>{escape(name)}</b><br>{pages}{len(data) / 1048576:.2f} MB</span>'
+                '<button data-act="reset" aria-label="Remove file">✕</button></div>')
+    el(f"file-{tool}").innerHTML = html
+
+
 def draw(tool):
     html = ""
     for i, item in enumerate(items[tool]):
@@ -110,7 +125,7 @@ def draw(tool):
                  if item["thumb"] else "")
         controls = ""
         if tool not in SELECT:
-            controls = (button("left", i, "←", "Move earlier") + button("right", i, "→", "Move later")
+            controls = (button("left", i, "← Earlier", "Move earlier") + button("right", i, "Later →", "Move later")
                         + (button("turn", i, "⟳", "Rotate") if tool == "organize" else "")
                         + button("remove", i, "✕", "Remove"))
         body = f"{image}<span>{escape(item['label'])}</span>"
@@ -122,6 +137,11 @@ def draw(tool):
     el(f"list-{tool}").innerHTML = html
     invalidate(tool)
     refresh(tool)
+    count(tool)
+    file_bar(tool)
+    if tool == "merge":
+        n = len(items[tool])
+        el("run-merge").textContent = f"Merge {n} PDFs" if n > 1 else "Merge PDFs"
 
 
 def data_url(png):
@@ -202,9 +222,10 @@ def publish(tool, result, filename, note=""):
     array = Uint8Array.new(len(result))
     array.assign(result)
     urls[tool] = URL.createObjectURL(Blob.new(to_js([array])))
-    say(tool, f'<p>Your file is ready ({len(result) / 1048576:.2f} MB). {note}</p>'
+    say(tool, f'<div class="done"><h2>Your file is ready</h2><p>{filename} · {len(result) / 1048576:.2f} MB</p>'
               f'<a class="btn primary" href="{urls[tool]}" download="{filename}">Download</a> '
-              '<button data-act="reset">Start over</button>')
+              '<button data-act="edit">Edit again</button> <button data-act="reset">Start over</button>'
+              f'<div>{note}</div><p>Next: <a href="#merge">Merge</a> <a href="#compress">Compress</a> <a href="#protect">Protect</a></p></div>')
 
 
 async def run(tool):
@@ -301,6 +322,12 @@ def on_click(event):
     if act == "copy":
         return start(tool, copy())
     cards = items[tool]
+    if act == "edit":
+        return invalidate(tool)
+    if act in ("all", "none", "odd", "even"):
+        for n, c in enumerate(cards):
+            c["on"] = act == "all" or (act == "odd" and n % 2 == 0) or (act == "even" and n % 2 == 1)
+        return draw(tool)
     if act == "reset":
         cards.clear()
         source.pop(tool, None)
@@ -317,6 +344,7 @@ def on_click(event):
         if act == "pick":  # no redraw, so keyboard focus stays on the card
             cards[i]["on"] = not cards[i].get("on")
             node.setAttribute("aria-pressed", "true" if cards[i]["on"] else "false")
+            count(tool)
             return invalidate(tool)
         elif act == "turn":
             cards[i]["turn"] = (cards[i]["turn"] + 90) % 360
@@ -354,6 +382,11 @@ def search(text):
 def on_option(event):
     if str(event.target.id) == "search":
         return search(str(event.target.value))
+    if str(event.target.id).startswith("size-"):
+        el(f"list-{key()}").style.setProperty("--thumb", f"{event.target.value}px")
+        return
+    if str(event.target.name) == "split-radio":
+        el("split-mode").value = event.target.value
     tool = str(event.target.id).split("-")[0]
     if tool in urls and not lock.locked():
         invalidate(tool)
@@ -370,7 +403,7 @@ async def boot():
         document.addEventListener("input", create_proxy(on_option))
         el("engine").className = "ready"
         el("engine").title = "Ready"
-        el("engine").innerHTML = '<i></i><span class="sr">Ready</span>'
+        el("engine").innerHTML = "<i></i><b>Ready</b>"
         el("search").disabled = False
         for tool in TOOLS:  # files chosen while loading
             picker = el(f"picker-{tool}")
