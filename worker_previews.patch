@@ -1,0 +1,858 @@
+diff --git a/README.md b/README.md
+index 3ee0a2d..efa71a1 100644
+--- a/README.md
++++ b/README.md
+@@ -1,5 +1,8 @@
+ # PDF Desk
+ Run locally: `python -m http.server 8000`, then open http://localhost:8000
+ After editing `app/registry.py`, run `python build.py` to rebuild the pages in `index.html`.
+-Test: `pip install pypdf pillow reportlab cryptography pytest && pytest`
++Test: `pip install pypdf pillow reportlab cryptography pymupdf pytest && pytest`
+ Deploy: upload the folder to GitHub Pages, Netlify or Cloudflare Pages.
++
++Python runs in a web worker. `mini-coi.js` (MIT) adds the headers the worker needs on static hosts.
++Previews and compression use PyMuPDF, which is licensed AGPL-3.0 (or commercially).
+diff --git a/app/main.py b/app/main.py
+index df138fa..3021e81 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -1,20 +1,26 @@
+-"""Navigation and DOM events."""
++"""Screen logic. Runs in a web worker, so the page never freezes."""
+ import asyncio
++import base64
++import traceback
+ from html import escape
+ 
+-import micropip
+-
+-from js import Blob, URL, Uint8Array, localStorage, window
+-from pyscript import document
++import pyodide_js
++from js import Blob, URL, Uint8Array
++from pyscript import document, window
+ from pyscript.ffi import create_proxy, to_js
+ 
+-import tools
+-from registry import MANY, TOOLS
++from registry import MANY, PAGED, TOOLS
+ 
+ LIMIT = 50 * 1024 * 1024
+-files = {k: [] for k in TOOLS}  # (name, bytes)
+-busy = False
+-url = None
++PINS = {"pypdf": "pypdf==6.1.0", "reportlab": "reportlab==4.4.3"}  # tested versions
++NEEDS = {"stamp": ["reportlab"], "compress": ["pymupdf"]}
++items = {k: [] for k in TOOLS}  # cards on screen
++source = {}  # the single open file for each non-merge tool
++installed = set()
++lock = asyncio.Lock()
++micropip = tools = None
++last_url = None
++extracted = ""
+ 
+ 
+ def el(id):
+@@ -22,136 +28,235 @@ def el(id):
+ 
+ 
+ def key():
+-    return window.location.hash[1:]
++    return str(window.location.hash)[1:]
+ 
+ 
+-async def prepare(tool):
+-    """Fetch a tool's extra packages, only when that tool is used."""
+-    if tool == "stamp":
+-        await micropip.install("reportlab")
++def say(tool, html):
++    el(f"status-{tool}").innerHTML = html
+ 
+ 
+-def reset(tool):
+-    files[tool].clear()
+-    el(f"picker-{tool}").value = ""
+-    show_files(tool)
++async def need(*packages):
++    """Install each package once; later calls return immediately."""
++    global micropip
++    missing = [p for p in packages if p not in installed]
++    if missing:
++        if micropip is None:
++            await pyodide_js.loadPackage("micropip")
++            import micropip as module
++            micropip = module
++        await micropip.install([PINS.get(p, p) for p in missing])
++        installed.update(missing)
+ 
+ 
+-async def warm(*_):
+-    if key() in TOOLS:
++async def guard(tool, job):
++    """One job at a time. Users see plain messages; details go to the console."""
++    async with lock:
+         try:
+-            await prepare(key())
++            await job
+         except Exception as exc:
+-            print(repr(exc))  # run() tries again and reports it
++            if not (tools and isinstance(exc, tools.Problem)):
++                traceback.print_exc()
++                exc = "Oops, something didn't work. Please try again."
++            say(tool, f'<p class="error">{escape(str(exc))}</p>')
++        refresh(tool)
++
++
++def start(tool, job):
++    asyncio.ensure_future(guard(tool, job))
++
++
++def refresh(tool):
++    el(f"run-{tool}").disabled = len(items[tool]) < (2 if tool == "merge" else 1) and tool not in source
++
+ 
++def button(act, i, label, name):
++    return f'<button data-act="{act}" data-i="{i}" aria-label="{name}">{label}</button>'
+ 
+-def show_files(tool):
+-    rows = ""
+-    for i, (name, data) in enumerate(files[tool]):
+-        up = f'<button data-up="{i}" aria-label="Move up">↑</button>' if i else ""
+-        rows += (f"<li><span>{escape(name)} ({len(data) / 1048576:.1f} MB)</span>"
+-                 f'{up}<button data-remove="{i}">Remove</button></li>')
+-    el(f"list-{tool}").innerHTML = rows
+-    el(f"run-{tool}").disabled = not files[tool] or (tool == "merge" and len(files[tool]) < 2)
+-    el(f"status-{tool}").innerHTML = ""
+ 
++def draw(tool):
++    html = ""
++    for i, item in enumerate(items[tool]):
++        image = (f'<img src="{item["thumb"]}" alt="" style="transform:rotate({item["turn"]}deg)">'
++                 if item["thumb"] else "")
++        controls = ""
++        if tool != "split":
++            controls = (button("left", i, "←", "Move earlier") + button("right", i, "→", "Move later")
++                        + (button("turn", i, "⟳", "Rotate") if tool == "organize" else "")
++                        + button("remove", i, "✕", "Remove"))
++        pick = f' data-act="pick" data-i="{i}" tabindex="0"' if tool == "split" else ""
++        chosen = ' class="on"' if item.get("on") else ""
++        html += f"<li{chosen}{pick}>{image}<span>{escape(item['label'])}</span><div>{controls}</div></li>"
++    el(f"list-{tool}").innerHTML = html
++    say(tool, "")
++    refresh(tool)
+ 
+-def fail(tool, message):
+-    el(f"status-{tool}").innerHTML = f'<p class="error">{escape(message)}</p>'
++
++def data_url(png):
++    return "data:image/png;base64," + base64.b64encode(png).decode()
++
++
++async def preview(data):
++    await need("pymupdf")
++    return [data_url(png) for png in tools.thumbnails(data)]
+ 
+ 
+ async def add(tool, chosen):
+     picked = [chosen.item(i) for i in range(chosen.length)]
++    if not picked:
++        return
++    used = sum(len(i["data"]) for i in items[tool] if tool in MANY)
++    if used + sum(f.size for f in picked) > LIMIT:
++        raise tools.Problem("These files are over the 50 MB limit.")
++    say(tool, "<p>Reading your files…</p><progress></progress>")
+     if tool not in MANY:
+         picked = picked[:1]
+-        files[tool].clear()
+-    if sum(len(d) for _, d in files[tool]) + sum(f.size for f in picked) > LIMIT:
+-        return fail(tool, "These files are over the 50 MB limit.")
++        items[tool].clear()
++        source.pop(tool, None)
+     for f in picked:
+         data = (await f.arrayBuffer()).to_bytes()
+-        files[tool].append((f.name, data))
+-    show_files(tool)
+-
+-
+-async def run():
+-    global busy, url
+-    tool = key()
+-    title, _, name, output, fields = TOOLS[tool]
+-    options = {f: el(f"{tool}-{f}").value for f, _, _ in fields}
+-    data = [d for _, d in files[tool]]
+-    busy = True
++        name = str(f.name)
++        if tool == "images":
++            thumbs = await preview(data)
++            items[tool].append(dict(label=name, data=data, thumb=thumbs[0], turn=0))
++            continue
++        total = tools.page_count(data) if tool != "protect" else 0
++        if tool == "merge":
++            thumbs = await preview(data)
++            items[tool].append(dict(label=f"{name} ({total} pages)", data=data, thumb=thumbs[0], turn=0))
++            continue
++        source[tool] = (name, data)
++        if tool in PAGED:
++            thumbs = await preview(data)
++            for n in range(total):
++                items[tool].append(dict(label=f"Page {n + 1}", page=n, data=b"", turn=0,
++                                        thumb=thumbs[n] if n < len(thumbs) else ""))
++        else:
++            items[tool].append(dict(label=name, data=data, thumb="", turn=0))
++    draw(tool)
++
++
++def publish(tool, result, filename, note=""):
++    global last_url
++    if last_url:
++        URL.revokeObjectURL(last_url)
++    array = Uint8Array.new(len(result))
++    array.assign(result)
++    last_url = URL.createObjectURL(Blob.new(to_js([array])))
++    say(tool, f'<p>Your file is ready ({len(result) / 1048576:.2f} MB). {note}</p>'
++              f'<a class="btn primary" href="{last_url}" download="{filename}">Download</a> '
++              '<button data-act="reset">Start over</button>')
++
++
++async def run(tool):
++    global extracted
+     el(f"run-{tool}").disabled = True
+-    el(f"status-{tool}").innerHTML = "<p>Processing…</p><progress></progress>"
+-    await asyncio.sleep(0.05)  # let the page repaint
+-    try:
+-        await prepare(tool)
+-        func = getattr(tools, name)
+-        result = func(data) if tool in MANY else func(data[0], **options)
+-        if url:
+-            URL.revokeObjectURL(url)
+-        array = Uint8Array.new(len(result))
+-        array.assign(result)
+-        url = URL.createObjectURL(Blob.new(to_js([array])))
+-        el(f"status-{tool}").innerHTML = (
+-            f'<p>Your file is ready ({len(result) / 1048576:.2f} MB).</p>'
+-            f'<a class="btn primary" href="{url}" download="{output}">Download</a> '
+-            '<button data-reset>Start over</button>')
+-    except ValueError as exc:
+-        fail(tool, str(exc))
+-    except Exception as exc:
+-        print(repr(exc))
+-        fail(tool, "Something went wrong with this file. Try another one.")
+-    finally:
+-        busy = False
+-        el(f"run-{tool}").disabled = False
++    say(tool, "<p>Working…</p><progress></progress>")
++    await asyncio.sleep(0.05)
++    await need(*NEEDS.get(tool, []))
++    options = {f: str(el(f"{tool}-{f}").value) for f, *_ in TOOLS[tool][3]}
++    cards = items[tool]
++    data = source[tool][1] if tool in source else b""
++    if tool == "merge":
++        publish(tool, tools.merge([c["data"] for c in cards]), "merged.pdf")
++    elif tool == "images":
++        publish(tool, tools.images_to_pdf([c["data"] for c in cards]), "images.pdf")
++    elif tool == "organize":
++        publish(tool, tools.arrange(data, [(c["page"], c["turn"]) for c in cards]), "organized.pdf")
++    elif tool == "split":
++        mode, on = options["mode"], [c["page"] for c in cards if c.get("on")]
++        if mode == "Selected pages into one PDF":
++            return publish(tool, tools.arrange(data, [(i, 0) for i in on]), "selected.pdf")
++        if mode == "Every page separately":
++            groups = [[c["page"]] for c in cards]
++        elif mode == "Every N pages":
++            size = int(options["size"]) if options["size"].isdigit() else 0
++            if size < 1:
++                raise tools.Problem("Enter a number of 1 or more.")
++            groups = [[c["page"] for c in cards[i:i + size]] for i in range(0, len(cards), size)]
++        else:
++            groups = tools.runs(on)
++        publish(tool, tools.split(data, groups), "split.zip")
++    elif tool == "text":
++        result = tools.extract_text(data)
++        extracted = result.decode()
++        publish(tool, result, "text.txt",
++                f'<br><textarea readonly>{escape(extracted[:20000])}</textarea>'
++                '<button data-act="copy">Copy text</button>')
++    elif tool == "compress":
++        result = tools.compress(data, options["level"])
++        saved = 100 - 100 * len(result) / len(data)
++        publish(tool, result, "compressed.pdf",
++                f"{saved:.0f}% smaller." if saved >= 1 else "This file is already as small as we can make it.")
++    else:
++        publish(tool, getattr(tools, {"stamp": "stamp", "protect": "protect"}[tool])(data, **options),
++                "watermarked.pdf" if tool == "stamp" else "secured.pdf")
++
++
++async def copy():
++    await window.navigator.clipboard.writeText(extracted)
+ 
+ 
+ def on_click(event):
+-    target = event.target
+-    if target.id == "theme":
++    if event.target.id == "theme":
+         dark = document.documentElement.classList.toggle("dark")
+-        localStorage.setItem("theme", "dark" if dark else "light")
+-    elif busy:
++        window.localStorage.setItem("theme", "dark" if dark else "light")
++        return
++    tool = key()
++    node = event.target.closest("[data-act], .run")
++    if not node or tool not in TOOLS or lock.locked():
+         return
+-    elif target.id == f"run-{key()}":
+-        asyncio.ensure_future(run())
+-    elif target.hasAttribute("data-reset"):
+-        reset(key())
+-    elif target.hasAttribute("data-remove"):
+-        files[key()].pop(int(target.getAttribute("data-remove")))
+-        el(f"picker-{key()}").value = ""
+-        show_files(key())
+-    elif target.hasAttribute("data-up"):
+-        i, chosen = int(target.getAttribute("data-up")), files[key()]
+-        chosen[i - 1], chosen[i] = chosen[i], chosen[i - 1]
+-        show_files(key())
++    act = node.getAttribute("data-act")
++    if not act:
++        return start(tool, run(tool))
++    if act == "copy":
++        return start(tool, copy())
++    cards = items[tool]
++    if act == "reset":
++        cards.clear()
++        source.pop(tool, None)
++        el(f"picker-{tool}").value = ""
++    else:
++        i = int(node.getAttribute("data-i"))
++        if act == "pick":
++            cards[i]["on"] = not cards[i].get("on")
++        elif act == "turn":
++            cards[i]["turn"] = (cards[i]["turn"] + 90) % 360
++        elif act == "remove":
++            cards.pop(i)
++        else:
++            j = i + (1 if act == "right" else -1)
++            if 0 <= j < len(cards):
++                cards[i], cards[j] = cards[j], cards[i]
++    draw(tool)
+ 
+ 
+ def on_change(event):
+     target = event.target
+-    if target.id.startswith("picker-") and not busy:
+-        asyncio.ensure_future(add(target.id[7:], target.files))
++    if str(target.id).startswith("picker-") and target.files.length:
++        tool = str(target.id)[7:]
++        start(tool, add(tool, target.files))
+ 
+ 
+-def on_drag(event):
+-    event.preventDefault()
+-
+-
+-def on_drop(event):
+-    event.preventDefault()
+-    if key() in TOOLS and not busy:
+-        asyncio.ensure_future(add(key(), event.dataTransfer.files))
+-
+-
+-for name, handler in (("click", on_click), ("change", on_change),
+-                      ("dragover", on_drag), ("drop", on_drop)):
+-    document.addEventListener(name, create_proxy(handler))
+-window.addEventListener("hashchange", create_proxy(warm))
+-if localStorage.getItem("theme") == "dark":
++async def boot():
++    global tools
++    try:
++        await need("pypdf", "pillow", "cryptography")  # before pypdf is imported
++        import tools as module
++        tools = module
++        document.addEventListener("click", create_proxy(on_click))
++        document.addEventListener("change", create_proxy(on_change))
++        el("engine").hidden = True
++        for tool in TOOLS:  # files chosen while loading
++            picker = el(f"picker-{tool}")
++            if picker.files.length:
++                start(tool, add(tool, picker.files))
++        await need("pymupdf", "reportlab")  # warm up in the background
++    except Exception:
++        traceback.print_exc()
++        if tools is None:
++            el("engine").innerHTML = '<p class="error">Oops, we couldn\'t start. Please reload the page.</p>'
++
++
++if window.localStorage.getItem("theme") == "dark":
+     document.documentElement.classList.add("dark")
+-el("engine").hidden = True
+-for tool in TOOLS:  # pick up files chosen while Python was loading
+-    picker = el(f"picker-{tool}")
+-    if picker.files.length:
+-        asyncio.ensure_future(add(tool, picker.files))
+-asyncio.ensure_future(warm())
++asyncio.ensure_future(boot())
+diff --git a/app/registry.py b/app/registry.py
+index 88cd51c..ac534e0 100644
+--- a/app/registry.py
++++ b/app/registry.py
+@@ -1,18 +1,26 @@
+ """Tool list, shared by build.py and main.py."""
+-# key: title, description, function, output name, option fields
++# key: (title, description, button label, option fields)
++# field: (name, label, type or list of choices, default)
+ TOOLS = {
+-    "merge": ("Merge PDFs", "Join several files into one.", "merge", "merged.pdf", []),
+-    "split": ("Split PDF", "Save page ranges as separate files.", "split", "split.zip",
+-              [("ranges", "Ranges, e.g. 1-3, 5 (blank: every page)", "text")]),
+-    "organize": ("Organize pages", "Rotate, delete and reorder.", "organize", "organized.pdf",
+-                 [("order", "Pages to keep, in order, e.g. 3, 1-2 (blank: all)", "text"),
+-                  ("rotate", "Rotate clockwise (degrees)", ["0", "90", "180", "270"])]),
+-    "images": ("Images to PDF", "Turn JPG and PNG files into a PDF.", "images_to_pdf", "images.pdf", []),
+-    "stamp": ("Watermark and numbers", "Add text or page numbers.", "stamp", "stamped.pdf",
+-              [("text", "Watermark text", "text"), ("numbers", "Page numbers", ["no", "yes"])]),
+-    "protect": ("Protect or unlock", "Add or remove a known password.", "protect", "secured.pdf",
+-                [("action", "Action", ["protect", "unlock"]), ("password", "Password", "password")]),
+-    "text": ("Extract text", "Save the text as a .txt file.", "extract_text", "text.txt", []),
+-    "compress": ("Compress PDF", "Shrink the file where possible.", "compress", "compressed.pdf", []),
++    "merge": ("Merge PDFs", "Join several files. Arrange them in the order you want.", "Merge PDFs", []),
++    "split": ("Split PDF", "Click pages to select them, or split automatically.", "Split PDF", [
++        ("mode", "How to split", ["Selected pages into one PDF", "Each group of selected pages",
++                                  "Every page separately", "Every N pages"], None),
++        ("size", "N (pages per file)", "number", "2")]),
++    "organize": ("Organize pages", "Move, rotate or remove pages.", "Save PDF", []),
++    "images": ("Images to PDF", "Turn JPG and PNG files into one PDF.", "Create PDF", []),
++    "stamp": ("Watermark and numbers", "Add a watermark or page numbers.", "Apply", [
++        ("text", "Watermark text", "text", ""),
++        ("position", "Position", ["Diagonal", "Top", "Bottom"], None),
++        ("opacity", "Strength", ["Light", "Medium", "Strong"], None),
++        ("numbers", "Page numbers", ["No", "Yes"], None)]),
++    "protect": ("Protect or unlock", "Add a password, or remove one you know.", "Save PDF", [
++        ("action", "Action", ["Protect", "Unlock"], None),
++        ("password", "Password", "password", ""),
++        ("confirm", "Repeat password (when protecting)", "password", "")]),
++    "text": ("Extract text", "Read, copy or download the text.", "Extract text", []),
++    "compress": ("Compress PDF", "Make the file smaller.", "Compress PDF", [
++        ("level", "Compression", ["Balanced", "Smallest file", "Best quality"], None)]),
+ }
+ MANY = ("merge", "images")
++PAGED = ("split", "organize")
+diff --git a/app/tools.py b/app/tools.py
+index 53fcd7c..ed04b74 100644
+--- a/app/tools.py
++++ b/app/tools.py
+@@ -1,21 +1,32 @@
+-"""PDF operations: bytes in, bytes out. No browser code here."""
++"""PDF operations: bytes in, bytes out. No browser code here.
++
++Heavy libraries are imported inside functions so they load only when needed.
++"""
+ import io
+ import zipfile
+ 
+-from PIL import Image
+ from pypdf import PdfReader, PdfWriter
+ 
+ 
++class Problem(ValueError):
++    """A message that is safe to show to the user."""
++
++
++class Locked(Problem):
++    pass
++
++
+ def _read(data, password=None):
+     try:
+         reader = PdfReader(io.BytesIO(data))
+         if reader.is_encrypted and not reader.decrypt(password or ""):
+-            raise ValueError("Wrong or missing password.")
++            raise Locked("Wrong password." if password else
++                         "This PDF is locked. Unlock it first with Protect or unlock.")
+         len(reader.pages)
+-    except ValueError:
++    except Locked:
+         raise
+     except Exception as exc:
+-        raise ValueError("This file could not be read as a PDF.") from exc
++        raise Problem("We couldn't open this file. Is it a valid PDF?") from exc
+     return reader
+ 
+ 
+@@ -25,20 +36,18 @@ def _save(writer):
+     return out.getvalue()
+ 
+ 
+-def parse_ranges(text, total):
+-    """'1-3, 5' -> [[0, 1, 2], [4]]. Blank means every page."""
+-    groups = []
+-    for part in (text.strip() or f"1-{total}").split(","):
+-        try:
+-            a, _, b = part.partition("-")
+-            a, b = int(a), int(b or a)
+-        except ValueError:
+-            raise ValueError(f"'{part.strip()}' is not a page range.") from None
+-        if not (1 <= a <= total and 1 <= b <= total):
+-            raise ValueError(f"Pages must be between 1 and {total}.")
+-        step = 1 if b >= a else -1
+-        groups.append([n - 1 for n in range(a, b + step, step)])
+-    return groups
++def page_count(data):
++    return len(_read(data).pages)
++
++
++def thumbnails(data, limit=60, width=140):
++    """PNG previews of the first `limit` pages (images work too)."""
++    import pymupdf
++    with pymupdf.open(stream=data) as doc:
++        for i in range(min(len(doc), limit)):
++            page = doc[i]
++            zoom = width / max(page.rect.width, 1)
++            yield page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom)).tobytes("png")
+ 
+ 
+ def merge(files):
+@@ -48,48 +57,63 @@ def merge(files):
+     return _save(writer)
+ 
+ 
+-def split(data, ranges=""):
+-    reader = _read(data)
+-    total = len(reader.pages)
+-    groups = parse_ranges(ranges, total) if ranges.strip() else [[i] for i in range(total)]
++def arrange(data, pages):
++    """pages: [(index, clockwise_degrees), ...] in output order."""
++    if not pages:
++        raise Problem("Keep or select at least one page.")
++    reader, writer = _read(data), PdfWriter()
++    for index, turn in pages:
++        writer.add_page(reader.pages[index]).rotate(turn)
++    return _save(writer)
++
++
++def split(data, groups):
++    """groups: lists of page indexes, one output file each. Returns a ZIP."""
++    if not groups:
++        raise Problem("Select at least one page.")
+     out = io.BytesIO()
+     with zipfile.ZipFile(out, "w") as archive:
+         for n, group in enumerate(groups, 1):
+-            writer = PdfWriter()
+-            for i in group:
+-                writer.add_page(reader.pages[i])
+-            archive.writestr(f"part-{n}.pdf", _save(writer))
++            archive.writestr(f"part-{n}.pdf", arrange(data, [(i, 0) for i in group]))
+     return out.getvalue()
+ 
+ 
+-def organize(data, order="", rotate="0"):
+-    reader = _read(data)
+-    writer = PdfWriter()
+-    for group in parse_ranges(order, len(reader.pages)):
+-        for i in group:
+-            page = writer.add_page(reader.pages[i])
+-            page.rotate(int(rotate))
+-    return _save(writer)
++def runs(indexes):
++    """[0, 1, 2, 5] -> [[0, 1, 2], [5]]"""
++    groups = []
++    for i in sorted(indexes):
++        if groups and groups[-1][-1] == i - 1:
++            groups[-1].append(i)
++        else:
++            groups.append([i])
++    return groups
+ 
+ 
+ def images_to_pdf(files):
++    from PIL import Image, ImageOps
+     try:
+         pages = []
+         for data in files:
+-            image = Image.open(io.BytesIO(data)).convert("RGBA")
++            image = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGBA")
+             white = Image.new("RGBA", image.size, "white")
+             pages.append(Image.alpha_composite(white, image).convert("RGB"))
+     except Exception as exc:
+-        raise ValueError("One of the files is not a readable image.") from exc
++        raise Problem("One of these files isn't an image we can read.") from exc
+     out = io.BytesIO()
+     pages[0].save(out, "PDF", save_all=True, append_images=pages[1:])
+     return out.getvalue()
+ 
+ 
+-def stamp(data, text="", numbers="no"):
+-    from reportlab.pdfgen import canvas  # loaded on demand
+-
++def stamp(data, text="", position="Diagonal", opacity="Light", numbers="No"):
++    from reportlab.pdfgen import canvas
++    if not text and numbers == "No":
++        raise Problem("Type a watermark or turn on page numbers.")
++    try:
++        text.encode("cp1252")
++    except UnicodeEncodeError:
++        raise Problem("The watermark supports Latin letters only.") from None
+     writer = PdfWriter(clone_from=_read(data))
++    alpha = {"Light": 0.25, "Medium": 0.45, "Strong": 0.7}[opacity]
+     for n, page in enumerate(writer.pages, 1):
+         page.transfer_rotation_to_content()
+         box = page.mediabox
+@@ -97,13 +121,15 @@ def stamp(data, text="", numbers="no"):
+         buf = io.BytesIO()
+         c = canvas.Canvas(buf, pagesize=(float(box.right), float(box.top)))
+         c.translate(float(box.left), float(box.bottom))
+-        if numbers == "yes":
+-            c.drawCentredString(w / 2, 24, str(n))
++        if numbers == "Yes":
++            c.setFont("Helvetica", 11)
++            c.drawCentredString(w / 2, 20, str(n))
+         if text:
+-            c.translate(w / 2, h / 2)
+-            c.rotate(45)
+-            c.setFont("Helvetica", 48)
+-            c.setFillGray(0.5, 0.35)
++            size = min(48, w * 1.5 / max(len(text), 1))
++            c.translate(w / 2, {"Diagonal": h / 2, "Top": h - 60, "Bottom": 48}[position])
++            c.rotate(45 if position == "Diagonal" else 0)
++            c.setFont("Helvetica", size)
++            c.setFillGray(0.4, alpha)
+             c.drawCentredString(0, 0, text)
+         c.showPage()
+         c.save()
+@@ -111,11 +137,13 @@ def stamp(data, text="", numbers="no"):
+     return _save(writer)
+ 
+ 
+-def protect(data, password="", action="protect"):
++def protect(data, password="", action="Protect", confirm=""):
+     if not password:
+-        raise ValueError("Enter a password.")
+-    writer = PdfWriter(clone_from=_read(data, password if action == "unlock" else None))
+-    if action == "protect":
++        raise Problem("Enter a password.")
++    if action == "Protect" and password != confirm:
++        raise Problem("The two passwords don't match.")
++    writer = PdfWriter(clone_from=_read(data, password if action == "Unlock" else None))
++    if action == "Protect":
+         writer.encrypt(password, algorithm="AES-256")
+     return _save(writer)
+ 
+@@ -123,19 +151,15 @@ def protect(data, password="", action="protect"):
+ def extract_text(data):
+     text = "\n\n".join(p.extract_text() for p in _read(data).pages)
+     if not text.strip():
+-        raise ValueError("No text found. Scanned pages need OCR, which is not supported.")
++        raise Problem("No text found. Scanned pages aren't supported yet.")
+     return text.encode("utf-8")
+ 
+ 
+-def compress(data):
+-    writer = PdfWriter(clone_from=_read(data))
+-    for page in writer.pages:
+-        for item in page.images:
+-            try:
+-                if item.image.mode in ("RGB", "L"):
+-                    item.replace(item.image, quality=60)
+-            except Exception:
+-                pass  # leave images that cannot be re-encoded
+-        page.compress_content_streams()
+-    result = _save(writer)
++def compress(data, level="Balanced"):
++    import pymupdf
++    _read(data)  # same friendly errors as the other tools
++    dpi, quality = {"Best quality": (200, 85), "Balanced": (144, 65), "Smallest file": (96, 45)}[level]
++    with pymupdf.open(stream=data) as doc:
++        doc.rewrite_images(dpi_threshold=dpi + 10, dpi_target=dpi, quality=quality)
++        result = doc.tobytes(garbage=4, deflate=True, use_objstms=1)
+     return result if len(result) < len(data) else data
+diff --git a/assets/style.css b/assets/style.css
+index b75dad2..78a214a 100644
+--- a/assets/style.css
++++ b/assets/style.css
+@@ -21,3 +21,13 @@ button,.btn{min-height:44px;padding:8px 16px;border-radius:8px;border:1px solid
+ .view{display:none}.view:target{display:block}
+ main:has(.view:target) #home{display:none}
+ :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
++.drop{position:relative}.drop:hover{border-color:var(--accent)}
++.drop input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
++ul.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
++.cards li{flex-direction:column;background:var(--card);border:2px solid var(--line);border-radius:12px;padding:8px;text-align:center}
++.cards li.on{border-color:var(--accent)}
++.cards img,.preview{max-width:100%;height:150px;object-fit:contain;background:#fff}
++.cards button{min-width:44px;padding:4px}.cards li[data-act=pick]{cursor:pointer}
++textarea{width:100%;min-height:240px;background:var(--card);color:var(--ink)}
++.py-error,.py-terminal{display:none!important}
++.slow{visibility:hidden;animation:late 0s 45s forwards}@keyframes late{to{visibility:visible}}
+diff --git a/build.py b/build.py
+index 7e0e897..d33fe24 100644
+--- a/build.py
++++ b/build.py
+@@ -8,31 +8,32 @@ sys.path.insert(0, "app")
+ from registry import MANY, TOOLS
+ 
+ 
+-def view(key, title, about, fields):
++def view(key, title, about, button, fields):
+     inputs = ""
+-    for name, label, kind in fields:
++    for name, label, kind, default in fields:
+         if isinstance(kind, list):
+             options = "".join(f"<option>{o}</option>" for o in kind)
+             control = f'<select id="{key}-{name}">{options}</select>'
+         else:
+-            control = f'<input id="{key}-{name}" type="{kind}">'
++            control = f'<input id="{key}-{name}" type="{kind}" value="{default}" min="1">'
+         inputs += f'<label class="field">{label}{control}</label>'
+     accept = ".jpg,.jpeg,.png" if key == "images" else ".pdf"
+     many = " multiple" if key in MANY else ""
+     return (f'<section class="view" id="{key}"><a href="#">All tools</a><h1>{title}</h1><p>{about}</p>'
+-            f'<label class="drop">Drop files here or choose them (50 MB max)<br>'
+-            f'<input id="picker-{key}" type="file" accept="{accept}"{many}></label>'
+-            f'<ul id="list-{key}"></ul>{inputs}'
+-            f'<button class="primary" id="run-{key}" disabled>{title}</button>'
++            f'<div class="drop">Drop files here or click to choose (50 MB max)'
++            f'<input id="picker-{key}" type="file" accept="{accept}"{many}></div>'
++            f'<ul class="cards" id="list-{key}"></ul>{inputs}'
++            f'<button class="primary run" id="run-{key}" disabled>{button}</button>'
+             f'<div id="status-{key}" role="status"></div></section>')
+ 
+ 
+ cards = "".join(f'<a class="card" href="#{k}"><h2>{t[0]}</h2>{t[1]}</a>' for k, t in TOOLS.items())
+-pages = ['<p id="engine" role="status">Getting the PDF engine ready. You can pick a tool and files now.</p>',
++pages = ['<div id="engine" role="status"><p>Getting ready. You can pick a tool and files now.</p>'
++         '<p class="slow">This is taking longer than usual. Check your connection and reload the page.</p></div>',
+          '<div id="home"><h1>PDF tools that stay on your device</h1>'
+          '<p>Your files are processed in this browser and are never uploaded.</p>'
+          f'<div class="grid">{cards}</div></div>']
+-pages += [view(k, t[0], t[1], t[4]) for k, t in TOOLS.items()]
++pages += [view(k, *t) for k, t in TOOLS.items()]
+ path = Path("index.html")
+ block = "<!--views-->\n" + "\n".join(pages) + "\n<!--/views-->"
+ path.write_text(re.sub(r"<!--views-->.*<!--/views-->", lambda _: block, path.read_text(), flags=re.S))
+diff --git a/index.html b/index.html
+index d707938..b7c6ed0 100644
+--- a/index.html
++++ b/index.html
+@@ -2,6 +2,7 @@
+ <html lang="en">
+ <head>
+ <meta charset="utf-8">
++<script src="mini-coi.js" scope="./"></script>
+ <meta name="viewport" content="width=device-width, initial-scale=1">
+ <title>PDF Desk</title>
+ <link rel="icon" href="data:,">
+@@ -14,18 +15,18 @@
+ <header><a href="#" class="brand">PDF Desk</a><button id="theme" type="button">Light / dark</button></header>
+ <main>
+ <!--views-->
+-<p id="engine" role="status">Getting the PDF engine ready. You can pick a tool and files now.</p>
+-<div id="home"><h1>PDF tools that stay on your device</h1><p>Your files are processed in this browser and are never uploaded.</p><div class="grid"><a class="card" href="#merge"><h2>Merge PDFs</h2>Join several files into one.</a><a class="card" href="#split"><h2>Split PDF</h2>Save page ranges as separate files.</a><a class="card" href="#organize"><h2>Organize pages</h2>Rotate, delete and reorder.</a><a class="card" href="#images"><h2>Images to PDF</h2>Turn JPG and PNG files into a PDF.</a><a class="card" href="#stamp"><h2>Watermark and numbers</h2>Add text or page numbers.</a><a class="card" href="#protect"><h2>Protect or unlock</h2>Add or remove a known password.</a><a class="card" href="#text"><h2>Extract text</h2>Save the text as a .txt file.</a><a class="card" href="#compress"><h2>Compress PDF</h2>Shrink the file where possible.</a></div></div>
+-<section class="view" id="merge"><a href="#">All tools</a><h1>Merge PDFs</h1><p>Join several files into one.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-merge" type="file" accept=".pdf" multiple></label><ul id="list-merge"></ul><button class="primary" id="run-merge" disabled>Merge PDFs</button><div id="status-merge" role="status"></div></section>
+-<section class="view" id="split"><a href="#">All tools</a><h1>Split PDF</h1><p>Save page ranges as separate files.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-split" type="file" accept=".pdf"></label><ul id="list-split"></ul><label class="field">Ranges, e.g. 1-3, 5 (blank: every page)<input id="split-ranges" type="text"></label><button class="primary" id="run-split" disabled>Split PDF</button><div id="status-split" role="status"></div></section>
+-<section class="view" id="organize"><a href="#">All tools</a><h1>Organize pages</h1><p>Rotate, delete and reorder.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-organize" type="file" accept=".pdf"></label><ul id="list-organize"></ul><label class="field">Pages to keep, in order, e.g. 3, 1-2 (blank: all)<input id="organize-order" type="text"></label><label class="field">Rotate clockwise (degrees)<select id="organize-rotate"><option>0</option><option>90</option><option>180</option><option>270</option></select></label><button class="primary" id="run-organize" disabled>Organize pages</button><div id="status-organize" role="status"></div></section>
+-<section class="view" id="images"><a href="#">All tools</a><h1>Images to PDF</h1><p>Turn JPG and PNG files into a PDF.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-images" type="file" accept=".jpg,.jpeg,.png" multiple></label><ul id="list-images"></ul><button class="primary" id="run-images" disabled>Images to PDF</button><div id="status-images" role="status"></div></section>
+-<section class="view" id="stamp"><a href="#">All tools</a><h1>Watermark and numbers</h1><p>Add text or page numbers.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-stamp" type="file" accept=".pdf"></label><ul id="list-stamp"></ul><label class="field">Watermark text<input id="stamp-text" type="text"></label><label class="field">Page numbers<select id="stamp-numbers"><option>no</option><option>yes</option></select></label><button class="primary" id="run-stamp" disabled>Watermark and numbers</button><div id="status-stamp" role="status"></div></section>
+-<section class="view" id="protect"><a href="#">All tools</a><h1>Protect or unlock</h1><p>Add or remove a known password.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-protect" type="file" accept=".pdf"></label><ul id="list-protect"></ul><label class="field">Action<select id="protect-action"><option>protect</option><option>unlock</option></select></label><label class="field">Password<input id="protect-password" type="password"></label><button class="primary" id="run-protect" disabled>Protect or unlock</button><div id="status-protect" role="status"></div></section>
+-<section class="view" id="text"><a href="#">All tools</a><h1>Extract text</h1><p>Save the text as a .txt file.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-text" type="file" accept=".pdf"></label><ul id="list-text"></ul><button class="primary" id="run-text" disabled>Extract text</button><div id="status-text" role="status"></div></section>
+-<section class="view" id="compress"><a href="#">All tools</a><h1>Compress PDF</h1><p>Shrink the file where possible.</p><label class="drop">Drop files here or choose them (50 MB max)<br><input id="picker-compress" type="file" accept=".pdf"></label><ul id="list-compress"></ul><button class="primary" id="run-compress" disabled>Compress PDF</button><div id="status-compress" role="status"></div></section>
++<div id="engine" role="status"><p>Getting ready. You can pick a tool and files now.</p><p class="slow">This is taking longer than usual. Check your connection and reload the page.</p></div>
++<div id="home"><h1>PDF tools that stay on your device</h1><p>Your files are processed in this browser and are never uploaded.</p><div class="grid"><a class="card" href="#merge"><h2>Merge PDFs</h2>Join several files. Arrange them in the order you want.</a><a class="card" href="#split"><h2>Split PDF</h2>Click pages to select them, or split automatically.</a><a class="card" href="#organize"><h2>Organize pages</h2>Move, rotate or remove pages.</a><a class="card" href="#images"><h2>Images to PDF</h2>Turn JPG and PNG files into one PDF.</a><a class="card" href="#stamp"><h2>Watermark and numbers</h2>Add a watermark or page numbers.</a><a class="card" href="#protect"><h2>Protect or unlock</h2>Add a password, or remove one you know.</a><a class="card" href="#text"><h2>Extract text</h2>Read, copy or download the text.</a><a class="card" href="#compress"><h2>Compress PDF</h2>Make the file smaller.</a></div></div>
++<section class="view" id="merge"><a href="#">All tools</a><h1>Merge PDFs</h1><p>Join several files. Arrange them in the order you want.</p><div class="drop">Drop files here or click to choose (50 MB max)<input id="picker-merge" type="file" accept=".pdf" multiple></div><ul class="cards" id="list-merge"></ul><button class="primary run" id="run-merge" disabled>Merge PDFs</button><div id="status-merge" role="status"></div></section>
++<section class="view" id="split"><a href="#">All tools</a><h1>Split PDF</h1><p>Click pages to select them, or split automatically.</p><div class="drop">Drop files here or click to choose (50 MB max)<input id="picker-split" type="file" accept=".pdf"></div><ul class="cards" id="list-split"></ul><label class="field">How to split<select id="split-mode"><option>Selected pages into one PDF</option><option>Each group of selected pages</option><option>Every page separately</option><option>Every N pages</option></select></label><label class="field">N (pages per file)<input id="split-size" type="number" value="2" min="1"></label><button class="primary run" id="run-split" disabled>Split PDF</button><div id="status-split" role="status"></div></section>
++<section class="view" id="organize"><a href="#">All tools</a><h1>Organize pages</h1><p>Move, rotate or remove pages.</p><div class="drop">Drop files here or click to choose (50 MB max)<input id="picker-organize" type="file" accept=".pdf"></div><ul class="cards" id="list-organize"></ul><button class="primary run" id="run-organize" disabled>Save PDF</button><div id="status-organize" role="status"></div></section>
++<section class="view" id="images"><a href="#">All tools</a><h1>Images to PDF</h1><p>Turn JPG and PNG files into one PDF.</p><div class="drop">Drop files here or click to choose (50 MB max)<input id="picker-images" type="file" accept=".jpg,.jpeg,.png" multiple></div><ul class="cards" id="list-images"></ul><button class="primary run" id="run-images" disabled>Create PDF</button><div id="status-images" role="status"></div></section>
++<section class="view" id="stamp"><a href="#">All tools</a><h1>Watermark and numbers</h1><p>Add a watermark or page numbers.</p><div class="drop">Drop files here or click to choose (50 MB max)<input id="picker-stamp" type="file" accept=".pdf"></div><ul class="cards" id="list-stamp"></ul><label class="field">Watermark text<input id="stamp-text" type="text" value="" min="1"></label><label class="field">Position<select id="stamp-position"><option>Diagonal</option><option>Top</option><option>Bottom</option></select></label><label class="field">Strength<select id="stamp-opacity"><option>Light</option><option>Medium</option><option>Strong</option></select></label><label class="field">Page numbers<select id="stamp-numbers"><option>No</option><option>Yes</option></select></label><button class="primary run" id="run-stamp" disabled>Apply</button><div id="status-stamp" role="status"></div></section>
++<section class="view" id="protect"><a href="#">All tools</a><h1>Protect or unlock</h1><p>Add a password, or remove one you know.</p><div class="drop">Drop files here or click to choose (50 MB max)<input id="picker-protect" type="file" accept=".pdf"></div><ul class="cards" id="list-protect"></ul><label class="field">Action<select id="protect-action"><option>Protect</option><option>Unlock</option></select></label><label class="field">Password<input id="protect-password" type="password" value="" min="1"></label><label class="field">Repeat password (when protecting)<input id="protect-confirm" type="password" value="" min="1"></label><button class="primary run" id="run-protect" disabled>Save PDF</button><div id="status-protect" role="status"></div></section>
++<section class="view" id="text"><a href="#">All tools</a><h1>Extract text</h1><p>Read, copy or download the text.</p><div class="drop">Drop files here or click to choose (50 MB max)<input id="picker-text" type="file" accept=".pdf"></div><ul class="cards" id="list-text"></ul><button class="primary run" id="run-text" disabled>Extract text</button><div id="status-text" role="status"></div></section>
++<section class="view" id="compress"><a href="#">All tools</a><h1>Compress PDF</h1><p>Make the file smaller.</p><div class="drop">Drop files here or click to choose (50 MB max)<input id="picker-compress" type="file" accept=".pdf"></div><ul class="cards" id="list-compress"></ul><label class="field">Compression<select id="compress-level"><option>Balanced</option><option>Smallest file</option><option>Best quality</option></select></label><button class="primary run" id="run-compress" disabled>Compress PDF</button><div id="status-compress" role="status"></div></section>
+ <!--/views-->
+ </main>
+-<script type="py" src="app/main.py" config="pyscript.toml"></script>
++<script type="py" worker src="app/main.py" config="pyscript.toml"></script>
+ </body>
+ </html>
+diff --git a/mini-coi.js b/mini-coi.js
+new file mode 100644
+index 0000000..6211443
+--- /dev/null
++++ b/mini-coi.js
+@@ -0,0 +1,28 @@
++/*! coi-serviceworker v0.1.7 - Guido Zuidhof and contributors, licensed under MIT */
++/*! mini-coi - Andrea Giammarchi and contributors, licensed under MIT */
++(({ document: d, navigator: { serviceWorker: s } }) => {
++  if (d) {
++    const { currentScript: c } = d;
++    s.register(c.src, { scope: c.getAttribute('scope') || '.' }).then(r => {
++      r.addEventListener('updatefound', () => location.reload());
++      if (r.active && !s.controller) location.reload();
++    });
++  }
++  else {
++    addEventListener('install', () => skipWaiting());
++    addEventListener('activate', e => e.waitUntil(clients.claim()));
++    addEventListener('fetch', e => {
++      const { request: r } = e;
++      if (r.cache === 'only-if-cached' && r.mode !== 'same-origin') return;
++      e.respondWith(fetch(r).then(r => {
++        const { body, status, statusText } = r;
++        if (!status || status > 399) return r;
++        const h = new Headers(r.headers);
++        h.set('Cross-Origin-Opener-Policy', 'same-origin');
++        h.set('Cross-Origin-Embedder-Policy', 'require-corp');
++        h.set('Cross-Origin-Resource-Policy', 'cross-origin');
++        return new Response(status == 204 ? null : body, { status, statusText, headers: h });
++      }));
++    });
++  }
++})(self);
+diff --git a/pyscript.toml b/pyscript.toml
+index 430bbc7..389f992 100644
+--- a/pyscript.toml
++++ b/pyscript.toml
+@@ -1,5 +1,3 @@
+-packages = ["pypdf", "pillow", "cryptography"]
+-
+ [files]
+ "./app/tools.py" = "tools.py"
+ "./app/registry.py" = "registry.py"
+diff --git a/tests/test_tools.py b/tests/test_tools.py
+index 1d86e46..1a4225c 100644
+--- a/tests/test_tools.py
++++ b/tests/test_tools.py
+@@ -2,28 +2,26 @@ import io, sys, zipfile
+ from pathlib import Path
+ import pytest
+ from PIL import Image
+-from pypdf import PdfReader
+ sys.path.insert(0, str(Path(__file__).parents[1] / "app"))
+ import tools
+ 
+ buf = io.BytesIO()
+ Image.new("RGB", (200, 300), "red").save(buf, "PNG")
+ PDF = tools.images_to_pdf([buf.getvalue()] * 3)
+-pages = lambda d: len(PdfReader(io.BytesIO(d)).pages)
+ 
+ def test_pages():
+-    assert pages(tools.merge([PDF, PDF])) == 6
+-    assert pages(tools.organize(PDF, "3,1", "90")) == 2
+-    assert len(zipfile.ZipFile(io.BytesIO(tools.split(PDF, "1-2,3"))).namelist()) == 2
+-    assert pages(tools.stamp(PDF, "Draft", "yes")) == 3
+-    assert pages(tools.compress(PDF)) == 3
++    assert tools.page_count(tools.merge([PDF, PDF])) == 6
++    assert tools.page_count(tools.arrange(PDF, [(2, 90), (0, 0)])) == 2
++    assert len(zipfile.ZipFile(io.BytesIO(tools.split(PDF, tools.runs([0, 2])))).namelist()) == 2
++    assert tools.page_count(tools.stamp(PDF, "Draft", numbers="Yes")) == 3
++    assert tools.page_count(tools.compress(PDF)) == 3
++    assert len(list(tools.thumbnails(PDF))) == 3
+ 
+ def test_password_and_errors():
+-    locked = tools.protect(PDF, "s3cret")
+-    assert PdfReader(io.BytesIO(locked)).is_encrypted
+-    assert pages(tools.protect(locked, "s3cret", "unlock")) == 3
+-    for call in (lambda: tools.protect(locked, "no", "unlock"),
+-                 lambda: tools.merge([b"junk"]),
+-                 lambda: tools.organize(PDF, "9")):
++    locked = tools.protect(PDF, "s3cret", confirm="s3cret")
++    with pytest.raises(tools.Locked):
++        tools.page_count(locked)
++    assert tools.page_count(tools.protect(locked, "s3cret", "Unlock")) == 3
++    for call in (lambda: tools.merge([b"junk"]), lambda: tools.arrange(PDF, [])):
+         with pytest.raises(ValueError):
+             call()
